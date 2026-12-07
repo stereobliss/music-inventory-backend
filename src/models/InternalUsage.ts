@@ -9,7 +9,11 @@ import {
 } from '../config/constants.js';
 
 export interface IUsageItem {
-  product: Types.ObjectId;
+  product?: Types.ObjectId;             // Optional when adHocInstrumentName is provided
+  adHocInstrumentName?: string;         // Free-text name for manually entered instruments
+  adHocInstrumentBrand?: string;
+  adHocInstrumentSerial?: string;
+  adHocInstrumentEstimatedValue?: number;
   quantityIssued: number;
   quantityReturned: number;
   serializedItemId?: Types.ObjectId;
@@ -120,7 +124,14 @@ export interface IInternalUsage extends Document {
 
 const UsageItemSchema = new Schema<IUsageItem>(
   {
-    product: { type: Schema.Types.ObjectId, ref: 'Product', required: true },
+    // Catalog instrument — set when renting a product from store stock
+    product: { type: Schema.Types.ObjectId, ref: 'Product', required: false },
+    // Ad-hoc instrument — set when renting an instrument NOT in the product catalog.
+    // These never affect stock counts, COGS, or dashboard valuations.
+    adHocInstrumentName: { type: String, trim: true },
+    adHocInstrumentBrand: { type: String, trim: true },
+    adHocInstrumentSerial: { type: String, trim: true },
+    adHocInstrumentEstimatedValue: { type: Number, min: 0 },
     quantityIssued: { type: Number, required: true, min: 1 },
     quantityReturned: { type: Number, default: 0, min: 0 },
     serializedItemId: { type: Schema.Types.ObjectId, ref: 'SerializedItem' },

@@ -1,5 +1,6 @@
 import mongoose, { Types } from 'mongoose';
 import { InternalUsage, IInternalUsage } from '../models/InternalUsage.js';
+import { AdHocInstrument } from '../models/AdHocInstrument.js';
 import { Sale } from '../models/Sale.js';
 import { UsageReturn } from '../models/UsageReturn.js';
 import { Product } from '../models/Product.js';
@@ -46,7 +47,12 @@ export interface IssueInternalUsageInput {
   monthlyRent?: number;
   includedAccessories?: string[];
   items: Array<{
-    product: string;
+    product?: string;                       // catalog product ID — omit for ad-hoc items
+    // Ad-hoc instrument fields (mutually exclusive with product)
+    adHocInstrumentName?: string;
+    adHocInstrumentBrand?: string;
+    adHocInstrumentSerial?: string;
+    adHocInstrumentEstimatedValue?: number;
     quantityIssued: number;
     serializedItemId?: string;
     issueCondition?: string;
@@ -104,6 +110,29 @@ export async function issueInstruments(input: IssueInternalUsageInput, actor: Au
     let firstProductName = 'Musical Instrument';
 
     for (const itemInput of input.items) {
+      // ── Ad-hoc instrument: no catalog lookup, no stock changes ───────────
+      if (!itemInput.product) {
+        const adHocName = itemInput.adHocInstrumentName?.trim();
+        if (!adHocName) {
+          throw new AppError('Each item must have either a catalog product ID or an instrument name.', 400, 'ITEM_MISSING');
+        }
+        if (firstProductName === 'Musical Instrument') {
+          firstProductName = adHocName;
+        }
+        processedItems.push({
+          // product intentionally omitted — this is an ad-hoc instrument
+          adHocInstrumentName: adHocName,
+          adHocInstrumentBrand: itemInput.adHocInstrumentBrand?.trim() || undefined,
+          adHocInstrumentSerial: itemInput.adHocInstrumentSerial?.trim() || undefined,
+          adHocInstrumentEstimatedValue: itemInput.adHocInstrumentEstimatedValue ?? undefined,
+          quantityIssued: 1,
+          quantityReturned: 0,
+          issueCondition: itemInput.issueCondition || ITEM_CONDITIONS.GOOD,
+        });
+        continue; // skip all stock/serial checks
+      }
+
+      // ── Catalog instrument: validate product, check/update stock ─────────
       const product = await Product.findById(itemInput.product).session(session);
       if (!product || !product.isActive) {
         throw new AppError(`Product ${itemInput.product} is invalid or inactive.`, 400, 'INVALID_PRODUCT');
@@ -211,8 +240,8 @@ export async function issueInstruments(input: IssueInternalUsageInput, actor: Au
           quantityReturned: 0,
           issueCondition: itemInput.issueCondition || ITEM_CONDITIONS.GOOD,
         });
-      }
-    }
+      } // end quantity-based branch
+    } // end item loop
 
     const isRental = input.isRental !== false;
     const lockInPeriodMonths = Math.max(1, input.lockInPeriodMonths || 3);
@@ -381,7 +410,7 @@ export async function returnInstruments(
     for (const returnInput of input.items) {
       const usageItem = usage.items.find(
         (i) =>
-          i.product.toString() === returnInput.product.toString() &&
+          i.product?.toString() === returnInput.product.toString() &&
           (!returnInput.serializedItemId ||
             i.serializedItemId?.toString() === returnInput.serializedItemId.toString())
       );

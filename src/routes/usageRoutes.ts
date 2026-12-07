@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { InternalUsage } from '../models/InternalUsage.js';
 import { UsageReturn } from '../models/UsageReturn.js';
+import { AdHocInstrument } from '../models/AdHocInstrument.js';
 import {
   issueInstruments,
   returnInstruments,
@@ -122,6 +123,82 @@ router.post(
     }
   }
 );
+
+// ── Rental-only KPI stats (used exclusively by the Rent Instrument tab) ────────
+// Returns all aggregated metrics for the rental section in one shot.
+// This endpoint is intentionally separate from /reports/dashboard so that
+// rental analytics live only inside the rental module — not on the CEO cockpit.
+router.get('/stats', requireAuth, requireRole(ROLES.SUPER_ADMIN, ROLES.MANAGER), async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const now = new Date();
+
+    const all = await InternalUsage.find({ isRental: true }).lean();
+
+    const active    = all.filter(u => u.status !== USAGE_STATUSES.RETURNED);
+    const returned  = all.filter(u => u.status === USAGE_STATUSES.RETURNED);
+    const overdue   = active.filter(u => u.expectedReturnDate && new Date(u.expectedReturnDate) < now);
+    const returning = active.filter(u => {
+      if (!u.expectedReturnDate) return false;
+      const daysLeft = (new Date(u.expectedReturnDate).getTime() - now.getTime()) / (1000 * 60 * 60 * 24);
+      return daysLeft >= 0 && daysLeft <= 7;
+    });
+
+    const totalRentCollected   = all.reduce((s, u) => s + (u.totalRentPaid  || 0), 0);
+    const totalRentPending     = active.reduce((s, u) => s + (u.totalRentDue  || 0), 0);
+    const totalOverdueRent     = overdue.reduce((s, u) => s + (u.totalRentDue || 0), 0);
+
+    // Deposits: use depositBalance when set, otherwise securityDeposit
+    const depositsHeld = active
+      .filter(u => u.depositRefundStatus !== 'REFUNDED')
+      .reduce((s, u) => s + (typeof u.depositBalance === 'number' ? u.depositBalance : (u.securityDeposit || 0)), 0);
+
+    const refundsPending = all
+      .filter(u => u.depositRefundStatus !== 'REFUNDED' && (u.securityDeposit || 0) > 0)
+      .reduce((s, u) => {
+        const bal = typeof u.depositBalance === 'number' ? u.depositBalance : (u.securityDeposit || 0);
+        return s + Math.max(0, bal);
+      }, 0);
+
+    // Fleet capex: cost of instruments currently out on rent
+    let fleetCapex = 0;
+    for (const u of active) {
+      for (const item of u.items || []) {
+        const prod = item.product as any;
+        fleetCapex += (prod?.purchaseCost || item.adHocInstrumentEstimatedValue || 0);
+      }
+    }
+
+    const allTimeCollected = all.reduce((s, u) => s + (u.totalRentPaid || 0), 0);
+    const capexRecoveryPct = fleetCapex > 0
+      ? Math.round((allTimeCollected / fleetCapex) * 100)
+      : 100;
+
+    res.json({
+      success: true,
+      data: {
+        // Agreement counts
+        totalAgreements:    all.length,
+        activeAgreements:   active.length,
+        returnedAgreements: returned.length,
+        overdueAgreements:  overdue.length,
+        returningThisWeek:  returning.length,
+
+        // Money
+        totalRentCollected,
+        totalRentPending,
+        totalOverdueRent,
+        depositsHeld,
+        refundsPending,
+
+        // Fleet
+        fleetCapex,
+        capexRecoveryPct,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 // Get internal usage by ID
 router.get('/:id', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
@@ -563,6 +640,53 @@ router.post(
           message: refundMsg,
         },
       });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// ── Ad-Hoc Instruments ────────────────────────────────────────────────────────
+// These are instruments rented but NOT part of the store product catalog.
+// Completely separate from stock inventory — no onHand counts, no COGS.
+
+// List all saved ad-hoc instruments (for suggestions in the rental form dropdown)
+router.get(
+  '/adhoc-instruments',
+  requireAuth,
+  async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const instruments = await AdHocInstrument.find()
+        .sort({ name: 1 })
+        .lean();
+      res.json({ success: true, data: { instruments } });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Save a new ad-hoc instrument for future re-use
+router.post(
+  '/adhoc-instruments',
+  requireAuth,
+  requireRole(ROLES.SUPER_ADMIN, ROLES.MANAGER),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { name, brand, category, serialNumber, description, estimatedValue, notes } = req.body;
+      if (!name || !String(name).trim()) {
+        return res.status(400).json({ success: false, message: 'Instrument name is required.' });
+      }
+      const instrument = await AdHocInstrument.create({
+        name: String(name).trim(),
+        brand: brand?.trim() || undefined,
+        category: category?.trim() || undefined,
+        serialNumber: serialNumber?.trim() || undefined,
+        description: description?.trim() || undefined,
+        estimatedValue: estimatedValue != null ? Number(estimatedValue) : undefined,
+        notes: notes?.trim() || undefined,
+      });
+      res.status(201).json({ success: true, data: { instrument } });
     } catch (err) {
       next(err);
     }

@@ -253,12 +253,27 @@ export const issueInternalUsageSchema = z.object({
     includedAccessories: z.array(z.string()).optional().default([]),
     items: z
       .array(
-        z.object({
-          product: z.string().min(1, 'Product ID is required'),
-          quantityIssued: z.number().int().min(1, 'Quantity must be at least 1'),
-          serializedItemId: z.string().optional(),
-          issueCondition: z.enum(Object.values(ITEM_CONDITIONS) as [string, ...string[]]).default(ITEM_CONDITIONS.GOOD),
-        })
+        z
+          .object({
+            // ── Catalog instrument (from store stock) ──────────────────────
+            product: z.string().optional(),
+            // ── Ad-hoc / manually entered instrument ──────────────────────
+            // These are NOT in the product catalog and do NOT affect stock.
+            adHocInstrumentName: z.string().optional(),
+            adHocInstrumentBrand: z.string().optional(),
+            adHocInstrumentSerial: z.string().optional(),
+            adHocInstrumentEstimatedValue: z.number().min(0).optional(),
+            // ── Common fields ─────────────────────────────────────────────
+            quantityIssued: z.number().int().min(1, 'Quantity must be at least 1'),
+            serializedItemId: z.string().optional(),
+            issueCondition: z
+              .enum(Object.values(ITEM_CONDITIONS) as [string, ...string[]])
+              .default(ITEM_CONDITIONS.GOOD),
+          })
+          .refine(
+            (item) => !!item.product || !!item.adHocInstrumentName?.trim(),
+            { message: 'Each item must have either a product ID (from catalog) or an instrument name (manual entry).' }
+          )
       )
       .min(1, 'At least one item must be issued'),
   }),
