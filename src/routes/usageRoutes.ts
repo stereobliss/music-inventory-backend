@@ -646,8 +646,26 @@ router.post(
   }
 );
 
+// ── Delete rental agreement (SuperAdmin only — for testing / data cleanup) ────
+router.delete(
+  '/:id',
+  requireAuth,
+  requireRole(ROLES.SUPER_ADMIN),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const usage = await InternalUsage.findById(req.params.id);
+      if (!usage) {
+        return res.status(404).json({ success: false, message: 'Rental agreement not found.' });
+      }
+      await InternalUsage.findByIdAndDelete(req.params.id);
+      res.json({ success: true, message: `Rental agreement ${usage.issueReference} deleted.` });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 // ── Ad-Hoc Instruments ────────────────────────────────────────────────────────
-// These are instruments rented but NOT part of the store product catalog.
 // Completely separate from stock inventory — no onHand counts, no COGS.
 
 // List all saved ad-hoc instruments (for suggestions in the rental form dropdown)
