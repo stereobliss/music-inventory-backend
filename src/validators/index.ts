@@ -345,7 +345,7 @@ export const returnInternalUsageSchema = z.object({
     items: z
       .array(
         z.object({
-          product: z.string().min(1, 'Product ID is required'),
+          product: z.string().optional(), // optional for ad-hoc instruments
           quantityReturned: z.number().int().min(1, 'Quantity must be at least 1'),
           serializedItemId: z.string().optional(),
           returnCondition: z.enum(Object.values(ITEM_CONDITIONS) as [string, ...string[]]),
@@ -353,7 +353,8 @@ export const returnInternalUsageSchema = z.object({
           inspectionNotes: z.string().optional(),
         })
       )
-      .min(1, 'At least one item must be returned'),
+      .optional()
+      .default([]), // empty array is valid for ad-hoc instrument agreements
   }),
 });
 

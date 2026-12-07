@@ -407,10 +407,18 @@ export async function returnInstruments(
 
     const processedReturnItems: any[] = [];
 
-    for (const returnInput of input.items) {
+    // If items array is empty it means all items are ad-hoc (no catalog product).
+    // Mark every ad-hoc item as fully returned without stock movements.
+    if (!input.items || input.items.length === 0) {
+      for (const item of usage.items) {
+        item.quantityReturned = item.quantityIssued;
+      }
+    }
+
+    for (const returnInput of (input.items || [])) {
       const usageItem = usage.items.find(
         (i) =>
-          i.product?.toString() === returnInput.product.toString() &&
+          i.product?.toString() === returnInput.product?.toString() &&
           (!returnInput.serializedItemId ||
             i.serializedItemId?.toString() === returnInput.serializedItemId.toString())
       );
@@ -428,7 +436,7 @@ export async function returnInstruments(
         );
       }
 
-      const product = await Product.findById(returnInput.product).session(session);
+      const product = await Product.findById(returnInput.product || undefined).session(session);
       if (!product) throw new AppError('Product not found.', 404);
 
       if (product.trackingMode === TRACKING_MODES.SERIALIZED && returnInput.serializedItemId) {
