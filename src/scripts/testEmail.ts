@@ -6,7 +6,7 @@ async function main() {
   console.log('Connecting to MongoDB...');
   await mongoose.connect(ENV.MONGODB_URI);
 
-  const target = process.argv[2] || ENV.ALERT_EMAIL || ENV.SMTP_USER;
+  const target = process.argv[2] || ENV.ALERT_EMAIL;
   console.log(`Dispatching test daily stock summary to ${target}...`);
   const log = await dispatchReportEmail('DAILY_STOCK_SUMMARY', target);
   console.log('SUCCESS! Report Log:', {

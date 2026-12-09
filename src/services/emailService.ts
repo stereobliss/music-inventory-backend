@@ -1,4 +1,3 @@
-import nodemailer, { Transporter } from 'nodemailer';
 import mongoose from 'mongoose';
 import { EmailReportConfig } from '../models/EmailReportConfig.js';
 import { EmailDeliveryLog } from '../models/EmailDeliveryLog.js';
@@ -28,67 +27,6 @@ export interface SendEmailParams {
   htmlContent: string;
   attachments?: EmailAttachment[];
   idempotencyKey?: string;
-}
-
-let cachedTransporter: Transporter | null = null;
-
-export function resetEmailTransporter(): void {
-  cachedTransporter = null;
-}
-
-export function getEmailTransporter(): Transporter | null {
-  if (cachedTransporter) {
-    return cachedTransporter;
-  }
-
-  const gmailUser = (process.env.GMAIL_USER || ENV.SMTP_USER || '').trim();
-  const rawPass = process.env.GMAIL_APP_PASSWORD || process.env.GMAIL_PASS || ENV.SMTP_PASS || '';
-  const gmailPass = rawPass.replace(/\s+/g, '').trim();
-
-  // 1. Direct Gmail SMTP via SSL on port 465
-  if (gmailUser && gmailPass) {
-    try {
-      cachedTransporter = nodemailer.createTransport({
-        host: 'smtp.gmail.com',
-        port: 465,
-        secure: true,
-        auth: {
-          user: gmailUser,
-          pass: gmailPass,
-        },
-        connectionTimeout: 15000,
-        greetingTimeout: 15000,
-        socketTimeout: 20000,
-      });
-      console.log(`[EMAIL_INIT] Configured Nodemailer Gmail SSL transporter (smtp.gmail.com:465) for ${gmailUser}`);
-      return cachedTransporter;
-    } catch (err) {
-      console.error('[EMAIL_INIT_ERROR] Failed to initialize Gmail SSL transporter:', err);
-    }
-  }
-
-  // 2. Custom SMTP host & user credentials
-  if (ENV.SMTP_HOST && ENV.SMTP_USER) {
-    try {
-      cachedTransporter = nodemailer.createTransport({
-        host: ENV.SMTP_HOST,
-        port: ENV.SMTP_PORT,
-        secure: ENV.SMTP_SECURE,
-        auth: {
-          user: ENV.SMTP_USER,
-          pass: (ENV.SMTP_PASS || '').replace(/\s+/g, '').trim(),
-        },
-        connectionTimeout: 15000,
-        greetingTimeout: 15000,
-      });
-      console.log(`[EMAIL_INIT] Configured Nodemailer custom SMTP transporter (${ENV.SMTP_HOST}:${ENV.SMTP_PORT})`);
-      return cachedTransporter;
-    } catch (err) {
-      console.error('[EMAIL_INIT_ERROR] Failed to initialize SMTP transporter:', err);
-    }
-  }
-
-  return null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -158,18 +96,11 @@ export async function getEmailEngineStatus() {
   await ensureResendStateInitialized();
   const apiKey = (process.env.RESEND_API_KEY || ENV.RESEND_API_KEY || '').trim();
   const resendConfigured = Boolean(apiKey && apiKey.startsWith('re_'));
-  const transporter = getEmailTransporter();
-  const nodemailerConfigured = Boolean(transporter);
   const dailyQuota = ENV.RESEND_DAILY_QUOTA || 100;
 
-  let activeEngine: 'RESEND' | 'NODEMAILER' | 'SIMULATED';
-  if (resendConfigured && !resendState.quotaExhausted && resendState.countToday < dailyQuota) {
-    activeEngine = 'RESEND';
-  } else if (nodemailerConfigured) {
-    activeEngine = 'NODEMAILER';
-  } else {
-    activeEngine = 'SIMULATED';
-  }
+  const activeEngine: 'RESEND' | 'SIMULATED' = resendConfigured && !resendState.quotaExhausted && resendState.countToday < dailyQuota
+    ? 'RESEND'
+    : 'SIMULATED';
 
   return {
     activeEngine,
@@ -181,15 +112,6 @@ export async function getEmailEngineStatus() {
       remainingToday: Math.max(0, dailyQuota - resendState.countToday),
       quotaExhausted: resendState.quotaExhausted,
       exhaustedReason: resendState.lastExhaustedReason,
-      lastFailoverAt: resendState.lastFailoverAt,
-    },
-    nodemailer: {
-      configured: nodemailerConfigured,
-      transportType: (process.env.GMAIL_USER || ENV.SMTP_USER) ? 'GMAIL_SSL' : 'CUSTOM_SMTP',
-      host: ENV.SMTP_HOST,
-      userMasked: (process.env.GMAIL_USER || ENV.SMTP_USER)
-        ? (process.env.GMAIL_USER || ENV.SMTP_USER).replace(/^(.{2})(.*)(@.*)$/, '$1***$3')
-        : null,
     },
   };
 }
@@ -245,8 +167,8 @@ async function resolveRecipients(
     }
   }
 
-  // Fallback to configured Gmail user or Alert Email
-  const adminEmail = process.env.GMAIL_USER || ENV.ALERT_EMAIL || ENV.SMTP_USER;
+  // Fallback to configured Alert Email
+  const adminEmail = process.env.ALERT_EMAIL || ENV.ALERT_EMAIL;
   if (adminEmail && adminEmail.includes('@')) {
     return [adminEmail.trim().toLowerCase()];
   }
@@ -338,41 +260,8 @@ async function sendViaResend(
   }
 }
 
-async function sendViaNodemailer(
-  senderFrom: string,
-  validRecipients: string[],
-  params: SendEmailParams
-): Promise<{ success: boolean; messageId?: string; error?: string }> {
-  const transporter = getEmailTransporter();
-  if (!transporter) {
-    return { success: false, error: 'No Nodemailer SMTP transporter configured' };
-  }
-
-  const mailOptions: any = {
-    from: senderFrom,
-    to: validRecipients.join(', '),
-    subject: params.subject,
-    html: params.htmlContent,
-  };
-
-  if (params.attachments && params.attachments.length > 0) {
-    mailOptions.attachments = params.attachments.map((att) => ({
-      filename: att.filename,
-      content: att.content,
-      contentType: att.contentType || 'application/pdf',
-    }));
-  }
-
-  try {
-    const info = await transporter.sendMail(mailOptions);
-    return { success: true, messageId: info.messageId };
-  } catch (err: any) {
-    return { success: false, error: err.message || String(err) };
-  }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
-// Intelligent Dual-Engine Dispatcher with Automatic Failover
+// Intelligent Resend-Only Dispatcher
 // ─────────────────────────────────────────────────────────────────────────────
 
 export async function sendNotificationEmail(params: SendEmailParams) {
@@ -389,9 +278,7 @@ export async function sendNotificationEmail(params: SendEmailParams) {
   }
 
   let status: 'SENT' | 'SIMULATED' | 'FAILED' = 'SIMULATED';
-  let provider: 'RESEND' | 'NODEMAILER' | 'SIMULATED' = 'SIMULATED';
-  let failoverFrom: string | undefined;
-  let failoverReason: string | undefined;
+  let provider: 'RESEND' | 'SIMULATED' = 'SIMULATED';
   let errorDetails: string | undefined;
   let providerReference: string | undefined;
 
@@ -410,11 +297,9 @@ export async function sendNotificationEmail(params: SendEmailParams) {
   const dailyQuota = ENV.RESEND_DAILY_QUOTA || 100;
   const canUseResend = resendConfigured && !resendState.quotaExhausted && resendState.countToday < dailyQuota;
 
-  const gmailUser = (process.env.GMAIL_USER || ENV.SMTP_USER || '').trim();
-  const rawSender = gmailUser || ENV.EMAIL_FROM || 'sales@stereobliss.com';
+  const rawSender = ENV.EMAIL_FROM || 'sales@stereobliss.com';
   const senderFrom = rawSender.includes('<') ? rawSender : `"${org.companyName}" <${rawSender}>`;
 
-  // 1. PRIMARY ATTEMPT: Resend API
   if (canUseResend) {
     const resendResult = await sendViaResend(org, senderFrom, validRecipients, params);
 
@@ -423,76 +308,22 @@ export async function sendNotificationEmail(params: SendEmailParams) {
       provider = 'RESEND';
       providerReference = resendResult.id;
       resendState.countToday++;
-      console.log(
-        `[EMAIL_SENT] "${params.subject}" delivered via Resend API to [${validRecipients.join(', ')}]. ID: ${resendResult.id} (Resend usage today: ${resendState.countToday}/${dailyQuota})`
-      );
+      console.log(`[EMAIL_SENT] "${params.subject}" → [${validRecipients.join(', ')}] via Resend. ID: ${resendResult.id} (${resendState.countToday}/${dailyQuota} today)`);
     } else {
-      // Resend failed — classify whether daily quota was exceeded or network error
       if (resendResult.isQuotaExceeded) {
         resendState.quotaExhausted = true;
         resendState.lastExhaustedReason = resendResult.error;
-        resendState.lastFailoverAt = new Date();
-        console.warn(
-          `[EMAIL_FAILOVER] Resend daily quota/limit reached (${resendResult.error}). Seamlessly switching to Nodemailer SMTP...`
-        );
-      } else {
-        console.warn(
-          `[EMAIL_FAILOVER] Resend delivery encountered error (${resendResult.error}). Attempting immediate fallback to Nodemailer SMTP...`
-        );
       }
-
-      // ── FAILOVER ATTEMPT: Nodemailer SMTP ──
-      const nodemailerResult = await sendViaNodemailer(senderFrom, validRecipients, params);
-
-      if (nodemailerResult.success) {
-        status = 'SENT';
-        provider = 'NODEMAILER';
-        failoverFrom = 'RESEND';
-        failoverReason = resendResult.error;
-        providerReference = nodemailerResult.messageId;
-        console.log(
-          `[EMAIL_FAILOVER_SUCCESS] "${params.subject}" delivered via Nodemailer SMTP fallback to [${validRecipients.join(', ')}]. MsgId: ${nodemailerResult.messageId}`
-        );
-      } else {
-        status = 'FAILED';
-        errorDetails = `Resend failed (${resendResult.error}); Nodemailer fallback failed (${nodemailerResult.error})`;
-        console.error(`[EMAIL_ERROR] Both Resend and Nodemailer failed for "${params.subject}":`, errorDetails);
-      }
+      status = 'FAILED';
+      errorDetails = resendResult.error;
+      console.error(`[EMAIL_FAILED] "${params.subject}" — Resend error: ${resendResult.error}`);
     }
   } else {
-    // 2. RESEND NOT AVAILABLE OR DAILY QUOTA ALREADY EXHAUSTED: Route directly to Nodemailer
-    if (resendConfigured && (resendState.quotaExhausted || resendState.countToday >= dailyQuota)) {
-      console.log(
-        `[EMAIL_ROUTER] Resend daily quota limit active (${resendState.countToday}/${dailyQuota}). Routing directly to Nodemailer SMTP.`
-      );
-      failoverFrom = 'RESEND';
-      failoverReason = resendState.lastExhaustedReason || `Daily quota of ${dailyQuota} emails reached`;
-    }
-
-    const nodemailerResult = await sendViaNodemailer(senderFrom, validRecipients, params);
-
-    if (nodemailerResult.success) {
-      status = 'SENT';
-      provider = 'NODEMAILER';
-      providerReference = nodemailerResult.messageId;
-      console.log(
-        `[EMAIL_SENT] "${params.subject}" delivered via Nodemailer SMTP to [${validRecipients.join(', ')}]. MsgId: ${nodemailerResult.messageId}`
-      );
-    } else {
-      if (!getEmailTransporter()) {
-        // Neither active Resend nor SMTP credentials configured — simulated mode
-        status = 'SIMULATED';
-        provider = 'SIMULATED';
-        providerReference = `sim-${Date.now()}`;
-        console.log(
-          `[EMAIL_SIMULATED] Subject: "${params.subject}" to [${validRecipients.join(', ')}] (Provide RESEND_API_KEY or SMTP credentials in .env for live transmission)`
-        );
-      } else {
-        status = 'FAILED';
-        errorDetails = nodemailerResult.error;
-        console.error(`[EMAIL_ERROR] Nodemailer delivery failed for "${params.subject}":`, errorDetails);
-      }
-    }
+    // Resend not configured or quota exhausted — log as simulated
+    status = 'SIMULATED';
+    provider = 'SIMULATED';
+    providerReference = `sim-${Date.now()}`;
+    console.log(`[EMAIL_SIMULATED] "${params.subject}" to [${validRecipients.join(', ')}] — set RESEND_API_KEY in environment to enable live dispatch.`);
   }
 
   const log = await EmailDeliveryLog.create({
@@ -502,8 +333,6 @@ export async function sendNotificationEmail(params: SendEmailParams) {
     bodySnippet: params.htmlContent.substring(0, 300).replace(/<[^>]+>/g, ''),
     status,
     provider,
-    failoverFrom,
-    failoverReason,
     deliveryAttempt: 1,
     providerReference,
     errorDetails,
@@ -1489,29 +1318,24 @@ export async function sendTestEmail(recipient?: string | string[], triggeredBy?:
   const nowStr = new Date().toLocaleString('en-IN', { dateStyle: 'full', timeStyle: 'medium' });
   const activeEngineLabel =
     engineStatus.activeEngine === 'RESEND'
-      ? 'Resend API (Primary HTTP Service)'
-      : engineStatus.activeEngine === 'NODEMAILER'
-      ? 'Nodemailer SMTP (Failover / Direct SMTP)'
-      : 'Simulated Engine (Dev / Audit Mode)';
+      ? 'Resend API'
+      : 'Simulated (configure RESEND_API_KEY to enable)';
 
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 620px; margin: auto; padding: 24px; border: 1px solid #10b981; border-radius: 12px; background: #ffffff;">
       <div style="border-bottom: 2px solid #10b981; padding-bottom: 12px; margin-bottom: 16px;">
-        <h2 style="color: #065f46; margin: 0; font-size: 20px;">✅ Dual-Engine Email System Verification</h2>
+        <h2 style="color: #065f46; margin: 0; font-size: 20px;">✅ Email System Verification</h2>
         <div style="color: #64748b; font-size: 13px; margin-top: 4px;">${org.companyName} — ${org.storeName}</div>
       </div>
       <p style="color: #334155; font-size: 14px; line-height: 1.6;">
-        This test confirms that your <strong>Dual-Engine Email Architecture (Resend API Primary + Nodemailer Auto-Failover)</strong> is functioning properly.
+        This test confirms that your <strong>Resend API email dispatch</strong> is functioning correctly.
       </p>
 
       <div style="background: #f0fdf4; border-left: 4px solid #10b981; padding: 16px; border-radius: 6px; margin: 16px 0;">
-        <div style="font-size: 12px; color: #166534; font-weight: 700; text-transform: uppercase;">⚡ Active Dispatch Engine: ${activeEngineLabel}</div>
+        <div style="font-size: 12px; color: #166534; font-weight: 700; text-transform: uppercase;">⚡ Active Engine: ${activeEngineLabel}</div>
         <div style="font-size: 13px; color: #065f46; margin-top: 8px;">
-          Resend Status: <strong>${engineStatus.resend.configured ? 'Configured' : 'Not Set'}</strong> 
-          (${engineStatus.resend.usedToday} / ${engineStatus.resend.dailyQuota} used today &bull; ${engineStatus.resend.remainingToday} remaining)
-        </div>
-        <div style="font-size: 13px; color: #065f46; margin-top: 4px;">
-          Nodemailer Failover: <strong>${engineStatus.nodemailer.configured ? 'Active & Ready' : 'Not Configured'}</strong> (${engineStatus.nodemailer.transportType})
+          Resend Status: <strong>${engineStatus.resend.configured ? 'Configured ✓' : 'Not configured — set RESEND_API_KEY'}</strong>
+          (${engineStatus.resend.usedToday} / ${engineStatus.resend.dailyQuota} used today · ${engineStatus.resend.remainingToday} remaining)
         </div>
         <div style="font-size: 13px; color: #065f46; margin-top: 4px;">
           Recipient: <strong>${validRecipients.join(', ')}</strong>
@@ -1522,13 +1346,8 @@ export async function sendTestEmail(recipient?: string | string[], triggeredBy?:
         <div style="font-size: 12px; color: #64748b; margin-top: 8px;">Timestamp: ${nowStr}</div>
       </div>
 
-      <div style="font-size: 12px; color: #475569; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 14px; line-height: 1.6;">
-        <strong>How Failover Works:</strong> All customer receipts, rental confirmations, and reminders send via Resend API. 
-        If your daily free limit (${engineStatus.resend.dailyQuota} emails) is reached or Resend reports rate limiting, our system auto-switches to Nodemailer SMTP instantly with zero message loss.
-      </div>
-
       <div style="margin-top: 24px; padding-top: 12px; border-top: 1px solid #e2e8f0; font-size: 11px; color: #94a3b8; text-align: center;">
-        Stereobliss Inventory System &bull; Intelligent Dual-Engine Transactional Mailer
+        ${org.companyName} Inventory System &bull; Resend Transactional Email
       </div>
     </div>
   `;
@@ -1536,7 +1355,7 @@ export async function sendTestEmail(recipient?: string | string[], triggeredBy?:
   return sendNotificationEmail({
     reportType: REPORT_TYPES.TEST_EMAIL,
     recipients: validRecipients,
-    subject: `✅ Dual-Engine Email Test Succeeded — ${org.companyName} (${new Date().toLocaleTimeString('en-IN')})`,
+    subject: `✅ Email Test — ${org.companyName} (${new Date().toLocaleTimeString('en-IN')})`,
     htmlContent: html,
   });
 }
