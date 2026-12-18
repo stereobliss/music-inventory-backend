@@ -52,6 +52,54 @@ router.post(
   }
 );
 
+// Rename a category
+router.patch(
+  '/categories/:id',
+  requireAuth,
+  requireRole(ROLES.SUPER_ADMIN, ROLES.MANAGER),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { name } = req.body;
+      if (!name || !String(name).trim()) {
+        return res.status(400).json({ success: false, message: 'Category name is required.' });
+      }
+      const category = await Category.findByIdAndUpdate(
+        req.params.id,
+        { name: String(name).trim() },
+        { new: true }
+      );
+      if (!category) {
+        return res.status(404).json({ success: false, message: 'Category not found.' });
+      }
+      res.json({ success: true, data: { category } });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Delete a category (soft-delete, blocked if products use it)
+router.delete(
+  '/categories/:id',
+  requireAuth,
+  requireRole(ROLES.SUPER_ADMIN, ROLES.MANAGER),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const inUse = await Product.countDocuments({ category: req.params.id, isActive: true });
+      if (inUse > 0) {
+        return res.status(400).json({
+          success: false,
+          message: `Cannot delete — ${inUse} active product${inUse > 1 ? 's are' : ' is'} using this category. Reassign them first.`,
+        });
+      }
+      await Category.findByIdAndUpdate(req.params.id, { isActive: false });
+      res.json({ success: true, message: 'Category removed.' });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 // Suppliers
 router.get('/suppliers', requireAuth, async (_req: Request, res: Response, next: NextFunction) => {
   try {
