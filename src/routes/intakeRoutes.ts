@@ -107,4 +107,74 @@ router.get('/receipts/all', requireAuth, async (_req: Request, res: Response, ne
   }
 });
 
+// Update a receipt (SuperAdmin only) — corrects notes, invoice ref, unit costs, selling prices
+// Quantity is intentionally not editable here — that would require reversing/re-applying stock counts.
+router.patch(
+  '/receipts/:id',
+  requireAuth,
+  requireRole(ROLES.SUPER_ADMIN),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { notes, invoiceReference, lineItems } = req.body;
+
+      const receipt = await PurchaseReceipt.findById(req.params.id)
+        .populate('lineItems.product', 'name sku purchaseCost defaultSellingPrice')
+        .populate('purchase');
+      if (!receipt) {
+        return res.status(404).json({ success: false, message: 'Receipt not found.' });
+      }
+
+      // Update notes on the receipt
+      if (notes !== undefined) receipt.notes = String(notes).trim() || undefined;
+
+      // Update unit costs on each line item (and sync to the product's current purchaseCost)
+      if (Array.isArray(lineItems)) {
+        for (const edit of lineItems) {
+          const line = receipt.lineItems.find(
+            (l) => l.product.toString() === String(edit.product)
+          );
+          if (!line) continue;
+
+          if (typeof edit.unitCost === 'number' && edit.unitCost >= 0) {
+            line.unitCost = edit.unitCost;
+            // Sync to product so future COGS calculations use the corrected cost
+            await (await import('../models/Product.js')).Product.findByIdAndUpdate(
+              edit.product,
+              { $set: { purchaseCost: edit.unitCost } }
+            );
+          }
+          if (typeof edit.sellingPrice === 'number' && edit.sellingPrice >= 0) {
+            // Sync selling price to product
+            await (await import('../models/Product.js')).Product.findByIdAndUpdate(
+              edit.product,
+              { $set: { defaultSellingPrice: edit.sellingPrice } }
+            );
+          }
+        }
+      }
+
+      await receipt.save();
+
+      // Also update invoiceReference on the linked Purchase doc
+      if (invoiceReference !== undefined && receipt.purchase) {
+        await (await import('../models/Purchase.js')).Purchase.findByIdAndUpdate(
+          receipt.purchase,
+          { $set: { invoiceReference: String(invoiceReference).trim() || undefined } }
+        );
+      }
+
+      const updated = await PurchaseReceipt.findById(receipt._id)
+        .populate('purchase', 'purchaseOrderNumber invoiceReference')
+        .populate('destinationLocation', 'name code')
+        .populate('lineItems.product', 'name sku brand trackingMode')
+        .populate('receivedBy', 'name email')
+        .lean();
+
+      res.json({ success: true, data: { receipt: updated } });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 export default router;
